@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>حارس السائق</title>
+<style>
+body{margin:0;background:#0f1b2d;color:#f2f5f7;font-family:system-ui,sans-serif;text-align:center;padding:16px}
+body.alarm{background:#b3261e}
+h1{margin:4px 0;font-size:24px}
+video{width:100%;max-width:420px;transform:scaleX(-1);border-radius:12px;background:#000}
+#status{font-size:28px;font-weight:700;margin:12px}
+button{font-size:20px;padding:14px 28px;border:0;border-radius:10px;background:#ffc14d;color:#0f1b2d;margin:6px}
+input{width:70%}
+</style>
+</head>
+<body>
+<h1>حارس السائق</h1>
+<video id="v" playsinline muted></video>
+<div id="status">اضغط على «تشغيل»</div>
+<div id="info"></div>
+<button id="start">تشغيل</button>
+<button id="test" disabled>تجربة الصوت</button>
+<p>حد إغلاق العين: <span id="tv">0.50</span><br><input id="th" type="range" min="0.3" max="0.8" step="0.05" value="0.5"></p>
+<p>مدة الإغلاق قبل الإنذار: <span id="dv">1.2</span> ثانية<br><input id="du" type="range" min="0.6" max="3" step="0.2" value="1.2"></p>
+<p>نموذج تجريبي: جرّبه والسيارة متوقفة. إذا أحسست بالنعاس فتوقف ونم، ولا تعتمد على التطبيق.</p>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const video = $("v");
+let model, audio, closedAt = 0, lostAt = 0, lastBeep = 0, lastFrame = -1;
+
+$("th").oninput = e => $("tv").textContent = (+e.target.value).toFixed(2);
+$("du").oninput = e => $("dv").textContent = (+e.target.value).toFixed(1);
+$("test").onclick = () => beep();
+
+function beep() {
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = "square";
+  o.frequency.value = 1800;
+  g.gain.value = 1;
+  o.connect(g).connect(audio.destination);
+  o.start();
+  o.stop(audio.currentTime + 0.35);
+  if (navigator.vibrate) navigator.vibrate(300);
+}
+
+async function keepAwake() {
+  try { await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && model) { keepAwake(); audio.resume(); }
+});
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  audio = new AudioContext();
+  $("status").textContent = "جاري التحميل...";
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+    await video.play();
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    model = await FaceLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" },
+      runningMode: "VIDEO",
+      numFaces: 1,
+      outputFaceBlendshapes: true
+    });
+    $("test").disabled = false;
+    keepAwake();
+    loop();
+  } catch (e) {
+    $("status").textContent = "تعذر التشغيل: " + e.message;
+    $("start").disabled = false;
+  }
+};
+
+function loop() {
+  const now = performance.now();
+  if (video.currentTime !== lastFrame) {
+    lastFrame = video.currentTime;
+    check(model.detectForVideo(video, now), now);
+  }
+  requestAnimationFrame(loop);
+}
+
+function check(result, now) {
+  let alarm = false, text;
+  const shapes = result.faceBlendshapes?.[0]?.categories;
+  if (!shapes) {
+    closedAt = 0;
+    lostAt ||= now;
+    text = "لا أرى وجهك";
+    alarm = now - lostAt > 3000;
+  } else {
+    lostAt = 0;
+    const score = n => shapes.find(c => c.categoryName === n).score;
+    const left = score("eyeBlinkLeft"), right = score("eyeBlinkRight");
+    const limit = +$("th").value;
+    $("info").textContent = `اليسرى ${left.toFixed(2)} | اليمنى ${right.toFixed(2)}`;
+    if (left > limit && right > limit) {
+      closedAt ||= now;
+      alarm = now - closedAt > $("du").value * 1000;
+      text = "العينان مغلقتان";
+    } else {
+      closedAt = 0;
+      text = "العينان مفتوحتان";
+    }
+  }
+  if (alarm) {
+    text = "استيقظ! توقف وارتح";
+    if (now - lastBeep > 500) { beep(); lastBeep = now; }
+  }
+  document.body.classList.toggle("alarm", alarm);
+  $("status").textContent = text;
+}
+</script>
+</body>
+</html>
